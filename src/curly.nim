@@ -161,8 +161,13 @@ proc destroy(waitGroup: WaitGroup) =
   deallocShared(waitGroup)
 
 proc destroy(rw: RequestWrap) {.gcsafe.} =
-  # Only called once libcurl has released the handle's options (after easy_reset)
-  # or before the request was ever added to a multi handle.
+  # headerList lifetime is tied to rw (the same lifetime the manual seq-backed
+  # slist used to have) to avoid freeing the slist while libcurl still uses it.
+  # WARNING: do NOT move this slist_free_all into request()/makeRequest return
+  # or close(stream) paths: streaming request() wakes on the first body chunk
+  # while the handle is still attached to multi and CURLOPT_HTTPHEADER is still
+  # referenced (e.g. on redirects). Every caller of destroy(rw) only runs after
+  # multi_remove_handle + easy_reset, or before the request entered multi.
   if rw.headerList != nil:
     slist_free_all(rw.headerList)
     rw.headerList = nil
