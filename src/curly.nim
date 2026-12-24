@@ -15,6 +15,12 @@ when not defined(windows):
 
 export httpheaders
 
+const
+  # Named libcurl option constants (avoid unexplained numeric option casts)
+  curOptPipeWait = libcurl.Option(237) # CURLOPT_PIPEWAIT
+  curMultiOptPipelining = MOption(3) # CURLMOPT_PIPELINING
+  curPipeMultiplex = 2 # CURLPIPE_MULTIPLEX
+
 block:
   let ret = global_init(GLOBAL_DEFAULT)
   if ret != E_OK:
@@ -79,7 +85,6 @@ type
     lock: Lock
     cond: Cond
     signaledAfterHeaders: bool
-    lastUpdate: int
     done: bool
 
   RequestWrapObj = object
@@ -91,11 +96,11 @@ type
     body: pointer
     bodyLen: int
     timeout: int
+    # Last time response bytes arrived (epoch seconds); accessed only on threadProc
+    lastUpdate: int
     tag: string
     waitGroup: WaitGroup
-    headerStringsForLibcurl: seq[string]
-    slistsForLibcurl: seq[Slist]
-    pslistForLibcurl: Pslist
+    headerList: Pslist
     responseHeadersForLibcurl: string
     responseBodyForLibcurl: string
     easyHandle: PCurl
@@ -156,6 +161,11 @@ proc destroy(waitGroup: WaitGroup) =
   deallocShared(waitGroup)
 
 proc destroy(rw: RequestWrap) {.gcsafe.} =
+  # Only called once libcurl has released the handle's options (after easy_reset)
+  # or before the request was ever added to a multi handle.
+  if rw.headerList != nil:
+    slist_free_all(rw.headerList)
+    rw.headerList = nil
   `=destroy`(rw[])
   deallocShared(rw)
 
@@ -172,6 +182,7 @@ proc curlHeaderWriteFn(
     i = request.responseHeadersForLibcurl.len
   request.responseHeadersForLibcurl.setLen(i + count)
   copyMem(request.responseHeadersForLibcurl[i].addr, buffer, count)
+  request.lastUpdate = epochTime().int
   result = size * count
 
 proc curlBodyWriteFn(
@@ -181,9 +192,9 @@ proc curlBodyWriteFn(
   outstream: pointer
 ): int {.cdecl.} =
   let request = cast[RequestWrap](outstream)
+  request.lastUpdate = epochTime().int
   if request.streamState.isSome:
     if not request.streamstate.get.signaledAfterHeaders:
-      discard request.easyHandle.easy_setopt(OPT_TIMEOUT, 0) # Remove timeout
       let tmp4 = allocShared0(4)
       discard request.easyHandle.easy_getinfo(INFO_RESPONSE_CODE, tmp4)
       var httpCode: uint32
@@ -200,8 +211,7 @@ proc curlBodyWriteFn(
       let i = request.responseBodyForLibcurl.len
       request.responseBodyForLibcurl.setLen(i + count)
       copyMem(request.responseBodyForLibcurl[i].addr, buffer, count)
-      request.streamState.get.lastUpdate = epochTime().int
-    signal(request.streamState.get.cond)
+      signal(request.streamState.get.cond)
   else:
     let i = request.responseBodyForLibcurl.len
     request.responseBodyForLibcurl.setLen(i + count)
@@ -212,36 +222,18 @@ proc curlBodyWriteFn(
 
 proc prepHeadersForLibcurl(rw: RequestWrap) =
   for (k, v) in rw.headers:
-    rw.headerStringsForLibcurl.add k & ": " & v
-
-  # Create the Pslist for passing headers to curl manually. This is to
-  # avoid needing to call slist_free_all which creates problems
-  for i, header in rw.headers:
-    rw.slistsForLibcurl.add(
-      Slist(data: rw.headerStringsForLibcurl[i].cstring, next: nil)
-    )
-  # Do this in two passes so the slists index addresses are stable
-  for i, header in rw.headers:
-    if i == 0:
-      rw.pslistForLibcurl = rw.slistsForLibcurl[0].addr
-    else:
-      var tail = rw.pslistForLibcurl
-      while tail.next != nil:
-        tail = tail.next
-      tail.next = rw.slistsForLibcurl[i].addr
+    # curl_slist_append copies the string into its own memory
+    rw.headerList = slist_append(rw.headerList, (k & ": " & v).cstring)
 
 proc addHeaders(dst: var HttpHeaders, src: string) =
-  let headerLines = src.split("\r\n")
-  for i, headerLine in headerLines:
-    if i == 0:
-      continue # Skip "HTTP/2 200" line
-    if headerLine == "":
+  # Response header blocks from redirects / 100-continue contain multiple status
+  # lines; skip every status line rather than only the first line.
+  for headerLine in src.split("\r\n"):
+    if headerLine.len == 0 or headerLine.startsWith("HTTP/"):
       continue
-    let parts = headerLine.split(":", 1)
-    if parts.len == 2:
-      dst.add((parts[0].strip(), parts[1].strip()))
-    else:
-      dst.add((parts[0].strip(), ""))
+    let idx = headerLine.find(':')
+    if idx > 0:
+      dst.add((headerLine[0 ..< idx].strip(), headerLine[idx + 1 .. ^1].strip()))
 
 proc threadProc(curl: Curly) {.raises: [].} =
   when not defined(windows): # Block SIGPIPE for this thread
@@ -286,15 +278,21 @@ proc threadProc(curl: Curly) {.raises: [].} =
         let easyHandle = curl.availableEasyHandles.popFirst()
 
         request.easyHandle = easyHandle
+        request.lastUpdate = epochTime().int
 
         discard easyHandle.easy_setopt(OPT_URL, request.url.cstring)
         discard easyHandle.easy_setopt(OPT_CUSTOMREQUEST, request.verb.cstring)
-        discard easyHandle.easy_setopt(OPT_TIMEOUT, request.timeout)
+        if request.streamState.isSome:
+          # Streaming inactivity timeout is enforced by the loop below so a
+          # long-lived stream is not killed by total duration.
+          discard easyHandle.easy_setopt(OPT_TIMEOUT, 0)
+        else:
+          discard easyHandle.easy_setopt(OPT_TIMEOUT, request.timeout)
 
-        # Set CURLOPT_PIPEWAIT
-        discard easyHandle.easy_setopt(cast[libcurl.Option](237), 1)
+        # CURLOPT_PIPEWAIT: wait for a multiplexed connection slot
+        discard easyHandle.easy_setopt(curOptPipeWait, 1)
 
-        discard easyHandle.easy_setopt(OPT_HTTPHEADER, request.pslistForLibcurl)
+        discard easyHandle.easy_setopt(OPT_HTTPHEADER, request.headerList)
 
         if cmpIgnoreCase(request.verb, "HEAD") == 0:
           discard easyHandle.easy_setopt(OPT_NOBODY, 1)
@@ -413,9 +411,9 @@ proc threadProc(curl: Curly) {.raises: [].} =
 
     let now = epochTime().int
     for _, request in curl.inFlight:
-      if request.streamState.isSome and request.streamState.get.lastUpdate > 0:
-        let secondsSinceLastUpdate = now - request.streamState.get.lastUpdate
-        if secondsSinceLastUpdate >= request.timeout and request.timeout > 0:
+      if request.lastUpdate > 0 and request.timeout > 0:
+        let secondsSinceLastUpdate = now - request.lastUpdate
+        if secondsSinceLastUpdate >= request.timeout:
           timeouts.add(request)
 
     if timeouts.len > 0:
@@ -425,7 +423,18 @@ proc threadProc(curl: Curly) {.raises: [].} =
         request.error = "Timeout was reached " & request.verb & ' ' & request.url
         easy_reset(request.easyHandle)
         curl.availableEasyHandles.addLast(request.easyHandle)
-        signal(request.streamState.get.cond)
+        if request.streamState.isSome:
+          withLock request.streamState.get.lock:
+            request.streamState.get.done = true
+            signal(request.streamState.get.cond)
+          if not request.streamState.get.signaledAfterHeaders:
+            request.waitGroup.done()
+        elif request.waitGroup != nil:
+          request.waitGroup.done()
+        else:
+          withLock curl.lock:
+            curl.requestsCompleted.addLast(request)
+          signal(curl.requestCompletedCond)
       timeouts.setLen(0)
 
     if numRunningHandles == 0:
@@ -451,8 +460,8 @@ proc newCurly*(maxInFlight = 16): Curly =
   result.multiHandle = multi_init()
   discard multi_setopt(
     result.multiHandle,
-    cast[MOption](3), # CURLMOPT_PIPELINING
-    2 # CURLPIPE_MULTIPLEX
+    curMultiOptPipelining,
+    curPipeMultiplex
   )
   result.maxInFlight = maxInFlight
   for i in 0 ..< maxInFlight:
@@ -551,11 +560,12 @@ proc request*(
     addHeaders(result.headers, rw.responseHeadersForLibcurl)
     result.internal = rw
   else:
+    let errorMsg = move rw.error
     deinitLock(rw.streamState.get.lock)
     deinitCond(rw.streamState.get.cond)
     destroy rw.waitGroup
     destroy rw
-    raise newException(CatchableError, move rw.error)
+    raise newException(CatchableError, errorMsg)
 
 proc read*(stream: ResponseStream, buffer: var string): int {.gcsafe.} =
   ## Adds new bytes received to `buffer`. Returns how many bytes were added.
